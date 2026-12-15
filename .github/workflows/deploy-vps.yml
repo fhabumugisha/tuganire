@@ -1,0 +1,102 @@
+name: Déploiement VPS
+
+# Rien ne transite par une saisie manuelle : un `input` n'est pas masqué dans le journal.
+# L'appelant ne choisit que l'environnement, et même cela ne suffit pas à viser prod —
+# la clé SSH porte une commande forcée qui fixe l'environnement côté serveur.
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Environnement VPS"
+        required: true
+        type: choice
+        options: [vps-dev, vps-prod]
+        default: vps-dev
+  push:
+    branches: [develop]
+
+concurrency:
+  group: vps-${{ inputs.environment || 'vps-dev' }}
+  cancel-in-progress: false
+
+jobs:
+  deployer:
+    name: ${{ inputs.environment || 'vps-dev' }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment || 'vps-dev' }}
+    permissions:
+      contents: read
+      packages: write
+    env:
+      ENVIRONNEMENT: ${{ inputs.environment || 'vps-dev' }}
+      COURT: ${{ (inputs.environment || 'vps-dev') == 'vps-prod' && 'prod' || 'dev' }}
+
+    steps:
+      # Un secret d'environnement absent retombe en silence sur celui du dépôt.
+      # DEPLOY_TARGET n'existe qu'au niveau de l'environnement : s'il manque, il est vide.
+      - name: Vérifier la configuration de l'environnement
+        env:
+          DEPLOY_TARGET: ${{ vars.DEPLOY_TARGET }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_HOST: ${{ vars.VPS_HOST }}
+          VPS_USER: ${{ vars.VPS_USER }}
+          VPS_KNOWN_HOSTS: ${{ vars.VPS_KNOWN_HOSTS }}
+        run: |
+          if [ "$DEPLOY_TARGET" != "$ENVIRONNEMENT" ]; then
+            echo "::error::Environnement « $ENVIRONNEMENT » non configuré (DEPLOY_TARGET)."
+            exit 1
+          fi
+          for nom in VPS_SSH_KEY VPS_HOST VPS_USER VPS_KNOWN_HOSTS; do
+            [ -n "${!nom}" ] || { echo "::error::Manquant pour $ENVIRONNEMENT : $nom"; exit 1; }
+          done
+
+      - uses: actions/checkout@v4
+
+      # Tests unitaires (surefire). Les IT Testcontainers restent dans ci.yml (verify).
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "21", cache: maven }
+      - name: Lancer les tests
+        run: ./mvnw -B -ntp test
+
+      - name: Composer le nom de l'image
+        run: echo "IMAGE=ghcr.io/$(echo '${{ github.repository_owner }}' | tr 'A-Z' 'a-z')/tuganire" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Construire et publier l'image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ github.sha }}
+            ${{ env.IMAGE }}:${{ env.COURT }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Le VPS garde son .env : ne transitent que le jeton du job et l'ordre de tirer.
+      - name: Déployer sur le VPS
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ vars.VPS_KNOWN_HOSTS }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VPS_HOST: ${{ vars.VPS_HOST }}
+          VPS_USER: ${{ vars.VPS_USER }}
+        run: |
+          umask 077
+          mkdir -p "$HOME/.ssh"
+          printf '%s\n' "$VPS_SSH_KEY"     > "$HOME/.ssh/vps_deploy"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$HOME/.ssh/vps_known_hosts"
+          printf '%s\n' "$GHCR_TOKEN" | ssh \
+            -i "$HOME/.ssh/vps_deploy" \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$HOME/.ssh/vps_known_hosts" \
+            -o ConnectTimeout=15 \
+            "$VPS_USER@$VPS_HOST" deployer

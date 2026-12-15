@@ -173,6 +173,11 @@ management:
     health:
       probes:
         enabled: true
+      # Sonde de déploiement du VPS : l'app et sa base, rien d'autre (Redis reste hors sonde,
+      # une panne de cache ne doit pas faire échouer un déploiement sain).
+      group:
+        readiness:
+          include: readinessState,db
       show-details: when-authorized
   info:
     env:
